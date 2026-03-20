@@ -541,6 +541,41 @@ def get_fa_args(
         dv,
     ]
 
+def _store_fa_nvshmem(out_tensor, softmax_tensor, cp_size, rank):
+    # allocate per-step symmetric tensors: idx 0 keeps full first-dim,
+    # idx > 0 get first-dim halved (integer division).
+    out_tensors = []
+    out_for_slow_tensors = []
+    softmax_tensors = []
+    softmax_for_slow_tensors = []
+
+    # first dimension to halve for non-zero indices
+    if len(out_tensor.shape) == 0:
+        first_dim = 1
+    else:
+        first_dim = out_tensor.shape[0]
+    half_first = max(1, first_dim // 2)
+
+    if len(softmax_tensor.shape) == 0:
+        soft_second = 1
+    else:
+        soft_second = softmax_tensor.shape[1]
+    soft_half_second = max(1, soft_second // 2)
+
+    for i in range(cp_size):
+        if i <= rank:
+            out_shape = tuple(out_tensor.shape)
+            soft_shape = tuple(softmax_tensor.shape)
+        else:
+            out_shape = (half_first, *out_tensor.shape[1:]) if len(out_tensor.shape) > 0 else (half_first,)
+            soft_shape = (softmax_tensor.shape[0], soft_half_second, *softmax_tensor.shape[2:]) if len(softmax_tensor.shape) > 0 else (soft_half_second,)
+
+        out_tensors.append(nvshmem.tensor(out_shape, out_tensor.dtype))
+        out_for_slow_tensors.append(nvshmem.tensor(out_shape, out_tensor.dtype))
+        softmax_tensors.append(nvshmem.tensor(soft_shape, softmax_tensor.dtype))
+        softmax_for_slow_tensors.append(nvshmem.tensor(soft_shape, softmax_tensor.dtype))
+
+    return out_tensors, out_for_slow_tensors, softmax_tensors, softmax_for_slow_tensors
 
 class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
     """
@@ -811,15 +846,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
 
 
-        def _store_fa_nvshmem(out_tensor, softmax_tensor):
-            # allocate symmetric tensors lazily and copy
-            # if not causal:
-            #     return
-            nvshmem_fa_out = nvshmem.tensor((cp_size, *out_tensor.shape), out_tensor.dtype)
-            out_for_slow = nvshmem.tensor((cp_size, *out_tensor.shape), out_tensor.dtype)
-            nvshmem_fa_softmax_lse = nvshmem.tensor((cp_size, *softmax_tensor.shape), softmax_tensor.dtype)
-            softmax_lse_for_slow = nvshmem.tensor((cp_size, *softmax_tensor.shape), softmax_tensor.dtype)
-            return nvshmem_fa_out, out_for_slow, nvshmem_fa_softmax_lse, softmax_lse_for_slow
+
             
 
 
@@ -856,12 +883,10 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         send_recv_reqs = [[], []]
 
         # Create a symmetric NVSHMEM tensor to hold this rank's KV chunk.
-        # nvshmem_kv = tex.create_nvshmem_tensor(list(p2p_comm_buffers[0].shape), p2p_comm_buffers[0].dtype)
         nvshmem_kv = nvshmem.tensor(list(p2p_comm_buffers[0].shape), dtype=p2p_comm_buffers[0].dtype) 
         # copy local KV into symmetric heap so remote ranks can fetch it
         nvshmem_kv.copy_(p2p_comm_buffers[0])
 
-        # nvshmem_q = tex.create_nvshmem_tensor(list(q.shape), q.dtype)
         nvshmem_q = nvshmem.tensor(list(q.shape), dtype=q.dtype)
         nvshmem_q.copy_(q)
         # Store slow rank's q in nvshmem
@@ -869,7 +894,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
         # NVSHMEM arrays for counting each rank's completed steps
         count_array = nvshmem.array((cp_size, ), dtype="uint64")
-        # total_count_array = nvshmem.array((1,), dtype=cp.int32) 
         count_array[:] = cp.zeros(cp_size, dtype="uint64")
         count_gather_array = nvshmem.array((cp_size * cp_size,), dtype="uint64")
         count_gather_array_fix = [nvshmem.array((cp_size), dtype="uint64") for i in range(cp_size)]
@@ -880,46 +904,520 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         device = Device()
         communicate_stream = device.create_stream()
         gather_info_stream = device.create_stream()
+        result_get_stream = device.create_stream()
         
         out = None
         for i in range(cp_size + 1):
-            # print(f"Rank {rank} entering step {i}")
-            # print(f"Rank {rank} count array: {count_array[:]}")
-            
             if i < cp_size:
-                with torch.cuda.stream(flash_attn_streams[i % 2]):
-                    # wait until KV is received
-                    nvshmem.quiet(communicate_stream) 
-                    
+                if count_array[i] == 0:
+                    with torch.cuda.stream(flash_attn_streams[i % 2]):
+                        # wait until KV is received
+                        nvshmem.quiet(communicate_stream) 
+                        communicate_stream.sync()
+                        
 
-                    if i < (cp_size - 1):
-                        # p2p_comm_buffers[i + 1] = nvshmem.tensor(list(p2p_comm_buffers[i].shape), dtype=p2p_comm_buffers[i].dtype)   
-                        # if nvshmem_kv is not None:
-                        # Use NVSHMEM get: compute owner of the (i+1)-th step KV block
-                        owner_idx = (rank - (i + 1)) % cp_size
-                        # Map owner idx to global rank (accounting for a2a groups)
-                        owner_global = cp_global_ranks[owner_idx * cp_size_a2a + rank_a2a]
-                        # nvshmem_get: dst (local buffer), src (symmetric address), peer=owner_global
-                        nvshmem_get_on_stream(p2p_comm_buffers[i + 1], nvshmem_kv, owner_global, stream=communicate_stream)
+                        if i < (cp_size - 1):
+                            # Use NVSHMEM get: compute owner of the (i+1)-th step KV block
+                            owner_idx = (rank - (i + 1)) % cp_size
+                            # Map owner idx to global rank (accounting for a2a groups)
+                            owner_global = cp_global_ranks[owner_idx * cp_size_a2a + rank_a2a]
+                            # nvshmem_get: dst (local buffer), src (symmetric address), peer=owner_global
+                            nvshmem_get_on_stream(p2p_comm_buffers[i + 1], nvshmem_kv, owner_global, stream=communicate_stream)
 
 
-                    if not fp8 or is_input_fp8 or int(os.getenv("NVTE_FP8_DPA_BWD", "1")):
-                        kv_inputs[i % 2] = p2p_comm_buffers[i]
-                    else:
-                        # KV exchange is in BF16/FP16, cast received KV in each step
-                        kv_inputs[i % 2] = QKV_quantizer(p2p_comm_buffers[i])._data
-                    if enable_mla:
-                        # If MLA, k and v are flattened, so split them after receiving.
-                        k_part = kv_inputs[i % 2][:k_numel].view(*k_shape)
-                        v_part = kv_inputs[i % 2][k_numel:].view(*v_shape)    
-                    if causal:                            
-                        if i == 0:
+                        if not fp8 or is_input_fp8 or int(os.getenv("NVTE_FP8_DPA_BWD", "1")):
+                            kv_inputs[i % 2] = p2p_comm_buffers[i]
+                        else:
+                            # KV exchange is in BF16/FP16, cast received KV in each step
+                            kv_inputs[i % 2] = QKV_quantizer(p2p_comm_buffers[i])._data
+                        if enable_mla:
+                            # If MLA, k and v are flattened, so split them after receiving.
+                            k_part = kv_inputs[i % 2][:k_numel].view(*k_shape)
+                            v_part = kv_inputs[i % 2][k_numel:].view(*v_shape)    
+                        if causal:                            
+                            if i == 0:
+                                if pad_between_seqs:
+                                    cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
+                                    )
+                                    cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_kv, cu_seqlens_kv_padded, cp_size, rank, True, True
+                                    )
+                                elif qkv_format == "thd":
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv // cp_size
+                                else:
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv
+                                if qkv_format == "bshd":
+                                    # [b, 2, sq//2, np, hn] -> [b, sq, np, hn]
+                                    q_inputs[i % 2] = q.view(q.shape[0], -1, *q.shape[-2:])
+                                    if enable_mla:
+                                        # [b, 2, sk//2, np, hn] -> [b, sk, np, hn]
+                                        k_part = k_part.view(k_part.shape[0], -1, *k_part.shape[-2:])
+                                        v_part = v_part.view(v_part.shape[0], -1, *v_part.shape[-2:])
+                                    else:
+                                        # [b, 2, sk//2, 2, np, hn] -> [b, sk, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                                            k.shape[0], -1, 2, *k.shape[-2:]
+                                        )
+                                elif qkv_format == "sbhd":
+                                    # [2, sq//2, b, np, hn] -> [sq, b, np, hn]
+                                    q_inputs[i % 2] = q.view(-1, *q.shape[-3:])
+                                    if enable_mla:
+                                        # [2, sk//2, b, np, hn] -> [sk, b, np, hn]
+                                        k_part = k_part.view(-1, *k_part.shape[2:])
+                                        v_part = v_part.view(-1, *v_part.shape[2:])
+                                    else:
+                                        # [2, sk//2, b, 2, np, hn] -> [sk, b, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                                            -1, k.shape[2], 2, *k.shape[-2:]
+                                        )
+                                elif qkv_format == "thd":
+                                    q_inputs[i % 2] = q
+                                if use_fused_attention:
+                                    if attn_bias is not None:
+                                        idx = (rank - i) % cp_size
+                                        attn_bias_inputs[i % 2] = torch.cat(
+                                            (
+                                                attn_bias[..., idx, :],
+                                                attn_bias[..., (2 * cp_size - idx - 1), :],
+                                            ),
+                                            dim=-1,
+                                        ).contiguous()
+
+                                    q_part = q_inputs[i % 2]
+                                    if not enable_mla:
+                                        # If MHA, then split the KV into k_part and v_part.
+                                        # Otherwise (MHA), k_part and v_part have already been split.
+                                        k_part = (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        )
+                                        v_part = (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        )
+                                    fp8_meta_kwargs = {}
+                                    if fp8:
+                                        q_part = QKV_quantizer.create_tensor_from_data(
+                                            q_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        k_part = QKV_quantizer.create_tensor_from_data(
+                                            k_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        v_part = QKV_quantizer.create_tensor_from_data(
+                                            v_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
+                                        fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
+
+                                    out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
+                                        is_training,
+                                        max_seqlen_q,
+                                        max_seqlen_kv,
+                                        cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv_per_step[i],
+                                        q_part,
+                                        k_part,
+                                        v_part,
+                                        fake_dtype=qkv_dtype,
+                                        fused_attention_backend=fused_attn_backend,
+                                        attn_scale=softmax_scale,
+                                        dropout=dropout_p,
+                                        qkv_layout=qkv_layout,
+                                        attn_mask_type=attn_mask_type,
+                                        attn_bias_type=attn_bias_type,
+                                        attn_bias=attn_bias_inputs[i % 2],
+                                        cu_seqlens_q_padded=cu_seqlens_q_padded,
+                                        cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                                        **fp8_meta_kwargs,
+                                    )
+                                    if fp8:
+                                        softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
+                                    else:
+                                        softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
+                                        attn_biases[i] = rest[0] if len(rest) > 0 else None
+                                else:
+                                    fa_forward_args_thd = get_fa_args(
+                                        True,
+                                        use_flash_attn_3,
+                                        qkv_format,
+                                        cu_seqlens_q=cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv=cu_seqlens_kv_per_step[i],
+                                        max_seqlen_q=max_seqlen_q,
+                                        max_seqlen_kv=max_seqlen_kv,
+                                    )
+                                    # Need to add MLA support once Flash Attention supports MLA
+                                    fa_outputs = flash_attn_fwd(
+                                        q_inputs[i % 2],
+                                        (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        ),
+                                        (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        ),
+                                        *fa_forward_args_thd,
+                                        causal=True,
+                                        **fa_forward_kwargs,
+                                    )
+                                    if not fa_utils.v2_7_0_plus:
+                                        out_per_step[i] = fa_outputs[4]
+                                        softmax_lse_per_step[i] = fa_outputs[5]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[7]
+                                    else:
+                                        out_per_step[i] = fa_outputs[0]
+                                        softmax_lse_per_step[i] = fa_outputs[1]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[3]
+
+                                # Store flash-attn outputs in NVSHMEM heap for CP communication (causal & flash-attn)
+
+                                nvshmem_fa_out, out_for_slow, nvshmem_fa_softmax_lse, softmax_lse_for_slow = _store_fa_nvshmem(out_per_step[i], softmax_lse_per_step[i], cp_size, rank)
+                                # print("shape of out_per_step[i]: ", out_per_step[i].shape)
+                                # print("shape of nvshmem_fa_out: ", nvshmem_fa_out.shape)
+                            elif i <= rank:
+                                if pad_between_seqs:
+                                    cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
+                                    )
+                                    cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_kv,
+                                        cu_seqlens_kv_padded,
+                                        cp_size,
+                                        (rank - i) % cp_size,
+                                        True,
+                                        False,
+                                    )
+                                elif qkv_format == "thd":
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv // (cp_size * 2)
+                                else:
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv_half
+                                if qkv_format == "bshd":
+                                    # [b, 2, sq//2, np, hn] -> [b, sq, np, hn]
+                                    q_inputs[i % 2] = q.view(q.shape[0], -1, *q.shape[-2:])
+                                    if enable_mla:
+                                        # [b, 2, sk//2, np, hn] -> [b, sk//2, np, hn]
+                                        k_part = k_part[:, 0, ...]
+                                        v_part = v_part[:, 0, ...]
+                                    else:
+                                        # [b, 2, sk//2, 2, np, hn] -> [b, sk//2, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2][:, 0, ...]
+                                elif qkv_format == "sbhd":
+                                    # [2, sq//2, b, np, hn] -> [sq, b, np, hn]
+                                    q_inputs[i % 2] = q.view(-1, *q.shape[-3:])
+                                    if enable_mla:
+                                        # [2, sk//2, b, np, hn] -> [sk//2, b, np, hn]
+                                        k_part = k_part[0]
+                                        v_part = v_part[0]
+                                    else:
+                                        # [2, sk//2, b, 2, np, hn] -> [sk//2, b, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2][0]
+                                elif qkv_format == "thd":
+                                    q_inputs[i % 2] = q
+                                    if enable_mla:
+                                        # [t, np, hn] -> [t/2, np, hn]
+                                        k_part = tex.thd_read_half_tensor(
+                                            k_part, cu_seqlens_kv_padded, 0
+                                        )
+                                        v_part = tex.thd_read_half_tensor(
+                                            v_part, cu_seqlens_kv_padded, 0
+                                        )
+                                    else:
+                                        # [2, t, np, hn] -> [2, t/2, np, hn]
+                                        kv_inputs[i % 2] = tex.thd_read_half_tensor(
+                                            kv_inputs[i % 2], cu_seqlens_kv_padded, 0
+                                        )
+                                if use_fused_attention:
+                                    if enable_mla:
+                                        k_part = k_part.contiguous()
+                                        v_part = v_part.contiguous()
+                                    else:
+                                        kv_inputs[i % 2] = kv_inputs[i % 2].contiguous()
+                                    if attn_bias is not None:
+                                        idx = (rank - i) % cp_size
+                                        attn_bias_inputs[i % 2] = attn_bias[..., idx, :].contiguous()
+
+                                    q_part = q_inputs[i % 2]
+                                    if not enable_mla:
+                                        k_part = (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        )
+                                        v_part = (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        )
+                                    fp8_meta_kwargs = {}
+                                    if fp8:
+                                        q_part = QKV_quantizer.create_tensor_from_data(
+                                            q_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        k_part = QKV_quantizer.create_tensor_from_data(
+                                            k_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        v_part = QKV_quantizer.create_tensor_from_data(
+                                            v_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
+                                        fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
+                                    out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
+                                        is_training,
+                                        max_seqlen_q,
+                                        max_seqlen_kv // 2,
+                                        cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv_per_step[i],
+                                        q_part,
+                                        k_part,
+                                        v_part,
+                                        qkv_dtype,
+                                        fused_attn_backend,
+                                        attn_scale=softmax_scale,
+                                        dropout=dropout_p,
+                                        qkv_layout=qkv_layout,
+                                        attn_mask_type="padding" if padding else "no_mask",
+                                        attn_bias_type=attn_bias_type,
+                                        attn_bias=attn_bias_inputs[i % 2],
+                                        cu_seqlens_q_padded=cu_seqlens_q_padded,
+                                        cu_seqlens_kv_padded=(
+                                            None
+                                            if cu_seqlens_kv_padded is None
+                                            else cu_seqlens_kv_padded // 2
+                                        ),
+                                        **fp8_meta_kwargs,
+                                    )
+                                    if fp8:
+                                        softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
+                                    else:
+                                        softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
+                                        attn_biases[i] = rest[0] if len(rest) > 0 else None
+                                else:
+                                    fa_forward_args_thd = get_fa_args(
+                                        True,
+                                        use_flash_attn_3,
+                                        qkv_format,
+                                        cu_seqlens_q=cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv=cu_seqlens_kv_per_step[i],
+                                        max_seqlen_q=max_seqlen_q,
+                                        max_seqlen_kv=max_seqlen_kv // 2,
+                                    )
+                                    if use_flash_attn_3 or (
+                                        fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
+                                    ):
+                                        fa_forward_kwargs["window_size"] = (-1, -1)
+                                    elif fa_utils.v2_7_0_plus:
+                                        fa_forward_kwargs["window_size_left"] = -1
+                                        fa_forward_kwargs["window_size_right"] = -1
+                                    # Need to add MLA support once Flash Attention supports MLA
+                                    fa_outputs = flash_attn_fwd(
+                                        q_inputs[i % 2],
+                                        (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        ),
+                                        (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        ),
+                                        *fa_forward_args_thd,
+                                        causal=False,
+                                        **fa_forward_kwargs,
+                                    )
+                                    if not fa_utils.v2_7_0_plus:
+                                        out_per_step[i] = fa_outputs[4]
+                                        softmax_lse_per_step[i] = fa_outputs[5]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[7]
+                                    else:
+                                        out_per_step[i] = fa_outputs[0]
+                                        softmax_lse_per_step[i] = fa_outputs[1]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[3]
+
+                            else:
+                                if pad_between_seqs:
+                                    cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, False, True
+                                    )
+                                    cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
+                                        cu_seqlens_kv,
+                                        cu_seqlens_kv_padded,
+                                        cp_size,
+                                        (rank - i) % cp_size,
+                                        True,
+                                        True,
+                                    )
+                                elif qkv_format == "thd":
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q // (cp_size * 2)
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv // cp_size
+                                else:
+                                    cu_seqlens_q_per_step[i] = cu_seqlens_q_half
+                                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv
+                                if qkv_format == "bshd":
+                                    # [b, 2, sq//2, np, hn] -> [b, sq//2, np, hn]
+                                    q_inputs[i % 2] = q[:, 1, ...]
+                                    if enable_mla:
+                                        # [b, 2, sk//2, np, hn] -> [b, sk, np, hn]
+                                        k_part = k_part.view(k_part.shape[0], -1, *k_part.shape[-2:])
+                                        v_part = v_part.view(v_part.shape[0], -1, *v_part.shape[-2:])
+                                    else:
+                                        # [b, 2, sk//2, 2, np, hn] -> [b, sk, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                                            k.shape[0], -1, 2, *k.shape[-2:]
+                                        )
+                                elif qkv_format == "sbhd":
+                                    # [2, sq//2, b, np, hn] -> [sq//2, b, np, hn]
+                                    q_inputs[i % 2] = q[1]
+                                    if enable_mla:
+                                        # [2, sk//2, b, np, hn] -> [sk, b, np, hn]
+                                        k_part = k_part.view(-1, *k_part.shape[2:])
+                                        v_part = v_part.view(-1, *v_part.shape[2:])
+                                    else:
+                                        # [2, sk//2, b, 2, np, hn] -> [sk, b, 2, np, hn]
+                                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                                            -1, k.shape[2], 2, *k.shape[-2:]
+                                        )
+                                elif qkv_format == "thd":
+                                    # [t, np, hn] -> [t/2, np, hn]
+                                    q_inputs[i % 2] = tex.thd_read_half_tensor(
+                                        q, cu_seqlens_q_padded, 1
+                                    )
+                                if use_fused_attention:
+                                    q_inputs[i % 2] = q_inputs[i % 2].contiguous()
+                                    if attn_bias is not None:
+                                        idx = (rank - i) % cp_size
+                                        attn_bias_inputs[i % 2] = torch.cat(
+                                            (
+                                                attn_bias_[..., 1, :, idx, :],
+                                                attn_bias_[..., 1, :, (2 * cp_size - idx - 1), :],
+                                            ),
+                                            dim=-1,
+                                        ).contiguous()
+
+                                    q_part = q_inputs[i % 2]
+                                    if not enable_mla:
+                                        k_part = (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        )
+                                        v_part = (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        )
+                                    fp8_meta_kwargs = {}
+                                    if fp8:
+                                        q_part = QKV_quantizer.create_tensor_from_data(
+                                            q_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        k_part = QKV_quantizer.create_tensor_from_data(
+                                            k_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        v_part = QKV_quantizer.create_tensor_from_data(
+                                            v_part, fake_dtype=qkv_dtype, internal=True
+                                        )
+                                        fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
+                                        fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
+                                    out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
+                                        is_training,
+                                        max_seqlen_q // 2,
+                                        max_seqlen_kv,
+                                        cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv_per_step[i],
+                                        q_part,
+                                        k_part,
+                                        v_part,
+                                        qkv_dtype,
+                                        fused_attn_backend,
+                                        attn_scale=softmax_scale,
+                                        dropout=dropout_p,
+                                        qkv_layout=qkv_layout,
+                                        attn_mask_type="padding" if padding else "no_mask",
+                                        attn_bias_type=attn_bias_type,
+                                        attn_bias=attn_bias_inputs[i % 2],
+                                        cu_seqlens_q_padded=(
+                                            None
+                                            if cu_seqlens_q_padded is None
+                                            else cu_seqlens_q_padded // 2
+                                        ),
+                                        cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                                        **fp8_meta_kwargs,
+                                    )
+                                    if fp8:
+                                        softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
+                                    else:
+                                        softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
+                                        attn_biases[i] = rest[0] if len(rest) > 0 else None
+                                else:
+                                    fa_forward_args_thd = get_fa_args(
+                                        True,
+                                        use_flash_attn_3,
+                                        qkv_format,
+                                        cu_seqlens_q=cu_seqlens_q_per_step[i],
+                                        cu_seqlens_kv=cu_seqlens_kv_per_step[i],
+                                        max_seqlen_q=max_seqlen_q // 2,
+                                        max_seqlen_kv=max_seqlen_kv,
+                                    )
+                                    if use_flash_attn_3 or (
+                                        fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
+                                    ):
+                                        fa_forward_kwargs["window_size"] = (-1, -1)
+                                    elif fa_utils.v2_7_0_plus:
+                                        fa_forward_kwargs["window_size_left"] = -1
+                                        fa_forward_kwargs["window_size_right"] = -1
+                                    # Need to add MLA support once Flash Attention supports MLA
+                                    fa_outputs = flash_attn_fwd(
+                                        q_inputs[i % 2],
+                                        (
+                                            kv_inputs[i % 2][..., 0, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][0]
+                                        ),
+                                        (
+                                            kv_inputs[i % 2][..., 1, :, :]
+                                            if qkv_format in ["bshd", "sbhd"]
+                                            else kv_inputs[i % 2][1]
+                                        ),
+                                        *fa_forward_args_thd,
+                                        causal=False,
+                                        **fa_forward_kwargs,
+                                    )
+                                    if not fa_utils.v2_7_0_plus:
+                                        out_per_step[i] = fa_outputs[4]
+                                        softmax_lse_per_step[i] = fa_outputs[5]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[7]
+                                    else:
+                                        out_per_step[i] = fa_outputs[0]
+                                        softmax_lse_per_step[i] = fa_outputs[1]
+                                        if not use_flash_attn_3:
+                                            rng_states[i] = fa_outputs[3]
+                        else:
                             if pad_between_seqs:
                                 cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
                                     cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
                                 )
                                 cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                    cu_seqlens_kv, cu_seqlens_kv_padded, cp_size, rank, True, True
+                                    cu_seqlens_kv,
+                                    cu_seqlens_kv_padded,
+                                    cp_size,
+                                    (rank - i) % cp_size,
+                                    True,
+                                    True,
                                 )
                             elif qkv_format == "thd":
                                 cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
@@ -927,32 +1425,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                             else:
                                 cu_seqlens_q_per_step[i] = cu_seqlens_q
                                 cu_seqlens_kv_per_step[i] = cu_seqlens_kv
-                            if qkv_format == "bshd":
-                                # [b, 2, sq//2, np, hn] -> [b, sq, np, hn]
-                                q_inputs[i % 2] = q.view(q.shape[0], -1, *q.shape[-2:])
-                                if enable_mla:
-                                    # [b, 2, sk//2, np, hn] -> [b, sk, np, hn]
-                                    k_part = k_part.view(k_part.shape[0], -1, *k_part.shape[-2:])
-                                    v_part = v_part.view(v_part.shape[0], -1, *v_part.shape[-2:])
-                                else:
-                                    # [b, 2, sk//2, 2, np, hn] -> [b, sk, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2].view(
-                                        k.shape[0], -1, 2, *k.shape[-2:]
-                                    )
-                            elif qkv_format == "sbhd":
-                                # [2, sq//2, b, np, hn] -> [sq, b, np, hn]
-                                q_inputs[i % 2] = q.view(-1, *q.shape[-3:])
-                                if enable_mla:
-                                    # [2, sk//2, b, np, hn] -> [sk, b, np, hn]
-                                    k_part = k_part.view(-1, *k_part.shape[2:])
-                                    v_part = v_part.view(-1, *v_part.shape[2:])
-                                else:
-                                    # [2, sk//2, b, 2, np, hn] -> [sk, b, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2].view(
-                                        -1, k.shape[2], 2, *k.shape[-2:]
-                                    )
-                            elif qkv_format == "thd":
-                                q_inputs[i % 2] = q
                             if use_fused_attention:
                                 if attn_bias is not None:
                                     idx = (rank - i) % cp_size
@@ -964,10 +1436,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                         dim=-1,
                                     ).contiguous()
 
-                                q_part = q_inputs[i % 2]
+                                q_part = q
                                 if not enable_mla:
-                                    # If MHA, then split the KV into k_part and v_part.
-                                    # Otherwise (MHA), k_part and v_part have already been split.
                                     k_part = (
                                         kv_inputs[i % 2][..., 0, :, :]
                                         if qkv_format in ["bshd", "sbhd"]
@@ -991,7 +1461,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                     )
                                     fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
                                     fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
-
                                 out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
                                     is_training,
                                     max_seqlen_q,
@@ -1001,8 +1470,8 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                     q_part,
                                     k_part,
                                     v_part,
-                                    fake_dtype=qkv_dtype,
-                                    fused_attention_backend=fused_attn_backend,
+                                    qkv_dtype,
+                                    fused_attn_backend,
                                     attn_scale=softmax_scale,
                                     dropout=dropout_p,
                                     qkv_layout=qkv_layout,
@@ -1030,178 +1499,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                 )
                                 # Need to add MLA support once Flash Attention supports MLA
                                 fa_outputs = flash_attn_fwd(
-                                    q_inputs[i % 2],
-                                    (
-                                        kv_inputs[i % 2][..., 0, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][0]
-                                    ),
-                                    (
-                                        kv_inputs[i % 2][..., 1, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][1]
-                                    ),
-                                    *fa_forward_args_thd,
-                                    causal=True,
-                                    **fa_forward_kwargs,
-                                )
-                                if not fa_utils.v2_7_0_plus:
-                                    out_per_step[i] = fa_outputs[4]
-                                    softmax_lse_per_step[i] = fa_outputs[5]
-                                    if not use_flash_attn_3:
-                                        rng_states[i] = fa_outputs[7]
-                                else:
-                                    out_per_step[i] = fa_outputs[0]
-                                    softmax_lse_per_step[i] = fa_outputs[1]
-                                    if not use_flash_attn_3:
-                                        rng_states[i] = fa_outputs[3]
-
-                            # Store flash-attn outputs in NVSHMEM heap for CP communication (causal & flash-attn)
-                            nvshmem_fa_out, out_for_slow, nvshmem_fa_softmax_lse, softmax_lse_for_slow = _store_fa_nvshmem(out_per_step[i], softmax_lse_per_step[i])
-                            # count_array[i] = 1  # Mark that this step has completed
-                            # total_count_array[0] = np.sum(count_array)
-
-                        elif i <= rank:
-                            # if count_array[i] == 1:
-                            #     continue  # This step has been computed
-                            if pad_between_seqs:
-                                cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                    cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
-                                )
-                                cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                    cu_seqlens_kv,
-                                    cu_seqlens_kv_padded,
-                                    cp_size,
-                                    (rank - i) % cp_size,
-                                    True,
-                                    False,
-                                )
-                            elif qkv_format == "thd":
-                                cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
-                                cu_seqlens_kv_per_step[i] = cu_seqlens_kv // (cp_size * 2)
-                            else:
-                                cu_seqlens_q_per_step[i] = cu_seqlens_q
-                                cu_seqlens_kv_per_step[i] = cu_seqlens_kv_half
-                            if qkv_format == "bshd":
-                                # [b, 2, sq//2, np, hn] -> [b, sq, np, hn]
-                                q_inputs[i % 2] = q.view(q.shape[0], -1, *q.shape[-2:])
-                                if enable_mla:
-                                    # [b, 2, sk//2, np, hn] -> [b, sk//2, np, hn]
-                                    k_part = k_part[:, 0, ...]
-                                    v_part = v_part[:, 0, ...]
-                                else:
-                                    # [b, 2, sk//2, 2, np, hn] -> [b, sk//2, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2][:, 0, ...]
-                            elif qkv_format == "sbhd":
-                                # [2, sq//2, b, np, hn] -> [sq, b, np, hn]
-                                q_inputs[i % 2] = q.view(-1, *q.shape[-3:])
-                                if enable_mla:
-                                    # [2, sk//2, b, np, hn] -> [sk//2, b, np, hn]
-                                    k_part = k_part[0]
-                                    v_part = v_part[0]
-                                else:
-                                    # [2, sk//2, b, 2, np, hn] -> [sk//2, b, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2][0]
-                            elif qkv_format == "thd":
-                                q_inputs[i % 2] = q
-                                if enable_mla:
-                                    # [t, np, hn] -> [t/2, np, hn]
-                                    k_part = tex.thd_read_half_tensor(
-                                        k_part, cu_seqlens_kv_padded, 0
-                                    )
-                                    v_part = tex.thd_read_half_tensor(
-                                        v_part, cu_seqlens_kv_padded, 0
-                                    )
-                                else:
-                                    # [2, t, np, hn] -> [2, t/2, np, hn]
-                                    kv_inputs[i % 2] = tex.thd_read_half_tensor(
-                                        kv_inputs[i % 2], cu_seqlens_kv_padded, 0
-                                    )
-                            if use_fused_attention:
-                                if enable_mla:
-                                    k_part = k_part.contiguous()
-                                    v_part = v_part.contiguous()
-                                else:
-                                    kv_inputs[i % 2] = kv_inputs[i % 2].contiguous()
-                                if attn_bias is not None:
-                                    idx = (rank - i) % cp_size
-                                    attn_bias_inputs[i % 2] = attn_bias[..., idx, :].contiguous()
-
-                                q_part = q_inputs[i % 2]
-                                if not enable_mla:
-                                    k_part = (
-                                        kv_inputs[i % 2][..., 0, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][0]
-                                    )
-                                    v_part = (
-                                        kv_inputs[i % 2][..., 1, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][1]
-                                    )
-                                fp8_meta_kwargs = {}
-                                if fp8:
-                                    q_part = QKV_quantizer.create_tensor_from_data(
-                                        q_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    k_part = QKV_quantizer.create_tensor_from_data(
-                                        k_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    v_part = QKV_quantizer.create_tensor_from_data(
-                                        v_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
-                                    fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
-                                out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
-                                    is_training,
-                                    max_seqlen_q,
-                                    max_seqlen_kv // 2,
-                                    cu_seqlens_q_per_step[i],
-                                    cu_seqlens_kv_per_step[i],
-                                    q_part,
-                                    k_part,
-                                    v_part,
-                                    qkv_dtype,
-                                    fused_attn_backend,
-                                    attn_scale=softmax_scale,
-                                    dropout=dropout_p,
-                                    qkv_layout=qkv_layout,
-                                    attn_mask_type="padding" if padding else "no_mask",
-                                    attn_bias_type=attn_bias_type,
-                                    attn_bias=attn_bias_inputs[i % 2],
-                                    cu_seqlens_q_padded=cu_seqlens_q_padded,
-                                    cu_seqlens_kv_padded=(
-                                        None
-                                        if cu_seqlens_kv_padded is None
-                                        else cu_seqlens_kv_padded // 2
-                                    ),
-                                    **fp8_meta_kwargs,
-                                )
-                                if fp8:
-                                    softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
-                                else:
-                                    softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
-                                    attn_biases[i] = rest[0] if len(rest) > 0 else None
-                            else:
-                                fa_forward_args_thd = get_fa_args(
-                                    True,
-                                    use_flash_attn_3,
-                                    qkv_format,
-                                    cu_seqlens_q=cu_seqlens_q_per_step[i],
-                                    cu_seqlens_kv=cu_seqlens_kv_per_step[i],
-                                    max_seqlen_q=max_seqlen_q,
-                                    max_seqlen_kv=max_seqlen_kv // 2,
-                                )
-                                if use_flash_attn_3 or (
-                                    fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
-                                ):
-                                    fa_forward_kwargs["window_size"] = (-1, -1)
-                                elif fa_utils.v2_7_0_plus:
-                                    fa_forward_kwargs["window_size_left"] = -1
-                                    fa_forward_kwargs["window_size_right"] = -1
-                                # Need to add MLA support once Flash Attention supports MLA
-                                fa_outputs = flash_attn_fwd(
-                                    q_inputs[i % 2],
+                                    q,
                                     (
                                         kv_inputs[i % 2][..., 0, :, :]
                                         if qkv_format in ["bshd", "sbhd"]
@@ -1227,302 +1525,23 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                     if not use_flash_attn_3:
                                         rng_states[i] = fa_outputs[3]
 
-                            # count_array[i] = 1  # Mark that this step has been completed
-                            # total_count_array[0] = np.sum(count_array)
-                        else:
-                            if pad_between_seqs:
-                                cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                    cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, False, True
-                                )
-                                cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                    cu_seqlens_kv,
-                                    cu_seqlens_kv_padded,
-                                    cp_size,
-                                    (rank - i) % cp_size,
-                                    True,
-                                    True,
-                                )
-                            elif qkv_format == "thd":
-                                cu_seqlens_q_per_step[i] = cu_seqlens_q // (cp_size * 2)
-                                cu_seqlens_kv_per_step[i] = cu_seqlens_kv // cp_size
-                            else:
-                                cu_seqlens_q_per_step[i] = cu_seqlens_q_half
-                                cu_seqlens_kv_per_step[i] = cu_seqlens_kv
-                            if qkv_format == "bshd":
-                                # [b, 2, sq//2, np, hn] -> [b, sq//2, np, hn]
-                                q_inputs[i % 2] = q[:, 1, ...]
-                                if enable_mla:
-                                    # [b, 2, sk//2, np, hn] -> [b, sk, np, hn]
-                                    k_part = k_part.view(k_part.shape[0], -1, *k_part.shape[-2:])
-                                    v_part = v_part.view(v_part.shape[0], -1, *v_part.shape[-2:])
-                                else:
-                                    # [b, 2, sk//2, 2, np, hn] -> [b, sk, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2].view(
-                                        k.shape[0], -1, 2, *k.shape[-2:]
-                                    )
-                            elif qkv_format == "sbhd":
-                                # [2, sq//2, b, np, hn] -> [sq//2, b, np, hn]
-                                q_inputs[i % 2] = q[1]
-                                if enable_mla:
-                                    # [2, sk//2, b, np, hn] -> [sk, b, np, hn]
-                                    k_part = k_part.view(-1, *k_part.shape[2:])
-                                    v_part = v_part.view(-1, *v_part.shape[2:])
-                                else:
-                                    # [2, sk//2, b, 2, np, hn] -> [sk, b, 2, np, hn]
-                                    kv_inputs[i % 2] = kv_inputs[i % 2].view(
-                                        -1, k.shape[2], 2, *k.shape[-2:]
-                                    )
-                            elif qkv_format == "thd":
-                                # nvshmem.quiet(communicate_stream)
-                                # torch.cuda.synchronize()
-                                # [t, np, hn] -> [t/2, np, hn]
-                                q_inputs[i % 2] = tex.thd_read_half_tensor(
-                                    q, cu_seqlens_q_padded, 1
-                                )
-                                print("finished tex.thd_read_half_tensor for q")
-                            if use_fused_attention:
-                                q_inputs[i % 2] = q_inputs[i % 2].contiguous()
-                                if attn_bias is not None:
-                                    idx = (rank - i) % cp_size
-                                    attn_bias_inputs[i % 2] = torch.cat(
-                                        (
-                                            attn_bias_[..., 1, :, idx, :],
-                                            attn_bias_[..., 1, :, (2 * cp_size - idx - 1), :],
-                                        ),
-                                        dim=-1,
-                                    ).contiguous()
-
-                                q_part = q_inputs[i % 2]
-                                if not enable_mla:
-                                    k_part = (
-                                        kv_inputs[i % 2][..., 0, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][0]
-                                    )
-                                    v_part = (
-                                        kv_inputs[i % 2][..., 1, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][1]
-                                    )
-                                fp8_meta_kwargs = {}
-                                if fp8:
-                                    q_part = QKV_quantizer.create_tensor_from_data(
-                                        q_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    k_part = QKV_quantizer.create_tensor_from_data(
-                                        k_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    v_part = QKV_quantizer.create_tensor_from_data(
-                                        v_part, fake_dtype=qkv_dtype, internal=True
-                                    )
-                                    fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
-                                    fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
-                                out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
-                                    is_training,
-                                    max_seqlen_q // 2,
-                                    max_seqlen_kv,
-                                    cu_seqlens_q_per_step[i],
-                                    cu_seqlens_kv_per_step[i],
-                                    q_part,
-                                    k_part,
-                                    v_part,
-                                    qkv_dtype,
-                                    fused_attn_backend,
-                                    attn_scale=softmax_scale,
-                                    dropout=dropout_p,
-                                    qkv_layout=qkv_layout,
-                                    attn_mask_type="padding" if padding else "no_mask",
-                                    attn_bias_type=attn_bias_type,
-                                    attn_bias=attn_bias_inputs[i % 2],
-                                    cu_seqlens_q_padded=(
-                                        None
-                                        if cu_seqlens_q_padded is None
-                                        else cu_seqlens_q_padded // 2
-                                    ),
-                                    cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-                                    **fp8_meta_kwargs,
-                                )
-                                if fp8:
-                                    softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
-                                else:
-                                    softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
-                                    attn_biases[i] = rest[0] if len(rest) > 0 else None
-                            else:
-                                fa_forward_args_thd = get_fa_args(
-                                    True,
-                                    use_flash_attn_3,
-                                    qkv_format,
-                                    cu_seqlens_q=cu_seqlens_q_per_step[i],
-                                    cu_seqlens_kv=cu_seqlens_kv_per_step[i],
-                                    max_seqlen_q=max_seqlen_q // 2,
-                                    max_seqlen_kv=max_seqlen_kv,
-                                )
-                                if use_flash_attn_3 or (
-                                    fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
-                                ):
-                                    fa_forward_kwargs["window_size"] = (-1, -1)
-                                elif fa_utils.v2_7_0_plus:
-                                    fa_forward_kwargs["window_size_left"] = -1
-                                    fa_forward_kwargs["window_size_right"] = -1
-                                # Need to add MLA support once Flash Attention supports MLA
-                                fa_outputs = flash_attn_fwd(
-                                    q_inputs[i % 2],
-                                    (
-                                        kv_inputs[i % 2][..., 0, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][0]
-                                    ),
-                                    (
-                                        kv_inputs[i % 2][..., 1, :, :]
-                                        if qkv_format in ["bshd", "sbhd"]
-                                        else kv_inputs[i % 2][1]
-                                    ),
-                                    *fa_forward_args_thd,
-                                    causal=False,
-                                    **fa_forward_kwargs,
-                                )
-                                if not fa_utils.v2_7_0_plus:
-                                    out_per_step[i] = fa_outputs[4]
-                                    softmax_lse_per_step[i] = fa_outputs[5]
-                                    if not use_flash_attn_3:
-                                        rng_states[i] = fa_outputs[7]
-                                else:
-                                    out_per_step[i] = fa_outputs[0]
-                                    softmax_lse_per_step[i] = fa_outputs[1]
-                                    if not use_flash_attn_3:
-                                        rng_states[i] = fa_outputs[3]
-                            # count_array[i] = 1  # Mark that this step has completed
-                            # total_count_array[0] = np.sum(count_array)
-                    else:
-                        if pad_between_seqs:
-                            cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
-                            )
-                            cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
-                                cu_seqlens_kv,
-                                cu_seqlens_kv_padded,
-                                cp_size,
-                                (rank - i) % cp_size,
-                                True,
-                                True,
-                            )
-                        elif qkv_format == "thd":
-                            cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
-                            cu_seqlens_kv_per_step[i] = cu_seqlens_kv // cp_size
-                        else:
-                            cu_seqlens_q_per_step[i] = cu_seqlens_q
-                            cu_seqlens_kv_per_step[i] = cu_seqlens_kv
-                        if use_fused_attention:
-                            if attn_bias is not None:
-                                idx = (rank - i) % cp_size
-                                attn_bias_inputs[i % 2] = torch.cat(
-                                    (
-                                        attn_bias[..., idx, :],
-                                        attn_bias[..., (2 * cp_size - idx - 1), :],
-                                    ),
-                                    dim=-1,
-                                ).contiguous()
-
-                            q_part = q
-                            if not enable_mla:
-                                k_part = (
-                                    kv_inputs[i % 2][..., 0, :, :]
-                                    if qkv_format in ["bshd", "sbhd"]
-                                    else kv_inputs[i % 2][0]
-                                )
-                                v_part = (
-                                    kv_inputs[i % 2][..., 1, :, :]
-                                    if qkv_format in ["bshd", "sbhd"]
-                                    else kv_inputs[i % 2][1]
-                                )
-                            fp8_meta_kwargs = {}
-                            if fp8:
-                                q_part = QKV_quantizer.create_tensor_from_data(
-                                    q_part, fake_dtype=qkv_dtype, internal=True
-                                )
-                                k_part = QKV_quantizer.create_tensor_from_data(
-                                    k_part, fake_dtype=qkv_dtype, internal=True
-                                )
-                                v_part = QKV_quantizer.create_tensor_from_data(
-                                    v_part, fake_dtype=qkv_dtype, internal=True
-                                )
-                                fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
-                                fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
-                            out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
-                                is_training,
-                                max_seqlen_q,
-                                max_seqlen_kv,
-                                cu_seqlens_q_per_step[i],
-                                cu_seqlens_kv_per_step[i],
-                                q_part,
-                                k_part,
-                                v_part,
-                                qkv_dtype,
-                                fused_attn_backend,
-                                attn_scale=softmax_scale,
-                                dropout=dropout_p,
-                                qkv_layout=qkv_layout,
-                                attn_mask_type=attn_mask_type,
-                                attn_bias_type=attn_bias_type,
-                                attn_bias=attn_bias_inputs[i % 2],
-                                cu_seqlens_q_padded=cu_seqlens_q_padded,
-                                cu_seqlens_kv_padded=cu_seqlens_kv_padded,
-                                **fp8_meta_kwargs,
-                            )
-                            if fp8:
-                                softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
-                            else:
-                                softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
-                                attn_biases[i] = rest[0] if len(rest) > 0 else None
-                        else:
-                            fa_forward_args_thd = get_fa_args(
-                                True,
-                                use_flash_attn_3,
-                                qkv_format,
-                                cu_seqlens_q=cu_seqlens_q_per_step[i],
-                                cu_seqlens_kv=cu_seqlens_kv_per_step[i],
-                                max_seqlen_q=max_seqlen_q,
-                                max_seqlen_kv=max_seqlen_kv,
-                            )
-                            # Need to add MLA support once Flash Attention supports MLA
-                            fa_outputs = flash_attn_fwd(
-                                q,
-                                (
-                                    kv_inputs[i % 2][..., 0, :, :]
-                                    if qkv_format in ["bshd", "sbhd"]
-                                    else kv_inputs[i % 2][0]
-                                ),
-                                (
-                                    kv_inputs[i % 2][..., 1, :, :]
-                                    if qkv_format in ["bshd", "sbhd"]
-                                    else kv_inputs[i % 2][1]
-                                ),
-                                *fa_forward_args_thd,
-                                causal=False,
-                                **fa_forward_kwargs,
-                            )
-                            if not fa_utils.v2_7_0_plus:
-                                out_per_step[i] = fa_outputs[4]
-                                softmax_lse_per_step[i] = fa_outputs[5]
-                                if not use_flash_attn_3:
-                                    rng_states[i] = fa_outputs[7]
-                            else:
-                                out_per_step[i] = fa_outputs[0]
-                                softmax_lse_per_step[i] = fa_outputs[1]
-                                if not use_flash_attn_3:
-                                    rng_states[i] = fa_outputs[3]
-            
             if i == 0:
                 count_array[i] = 1 
             if i > 0:
-                if i < 4 and count_array[i] == 1:
+                if i < cp_size and count_array[i] == 1:
                     communication_sync_signal_buffer, size, dtype = nvshmem.array_get_buffer(communication_sync_signal) 
-                    nvshmem.signal_wait(communication_sync_signal_buffer, 2, nvshmem.ComparisonType.CMP_EQ, communicate_stream)
+                    nvshmem.signal_wait(communication_sync_signal_buffer, 2, nvshmem.ComparisonType.CMP_EQ, result_get_stream)
                     print(f"{rank} finished wait signal")
                     print(communication_sync_signal[0])
                     communication_sync_signal[0] = 0
+                    nvshmem.quiet(result_get_stream)
+                    result_get_stream.sync()
                     print("finished reset")
-                elif i < 4:
+                    out_per_step[i] = nvshmem_fa_out[i]
+                    softmax_lse_per_step[i] = nvshmem_fa_softmax_lse[i]
+                    print("shape of nvshmem_fa_out: ", nvshmem_fa_out[i].shape)
+                    print("shape of out after copy from nvshmem: ", out_per_step[i].shape)
+                elif i < cp_size:
                     count_array[i] = 1  # Mark that this step has been computed
                 # wait until fwd restuls correction of last step is done
                 if i > 1:
@@ -1553,8 +1572,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                                     q.shape
                                 )
                     elif (i - 1) <= rank or not causal:
-                        # if rank == 0:
-                        #     print("rank 0 start the correction")
                         flash_attn_fwd_softmax_lse_correction(
                             softmax_lse, softmax_lse_per_step[i - 1]
                         )
@@ -1594,7 +1611,12 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             # Map owner idx to global rank (accounting for a2a groups)
             owner_global = cp_global_ranks[slow_rank * cp_size_a2a + rank_a2a]
             # nvshmem_get: dst (local buffer), src (symmetric address), peer=owner_global
+            nvtx.range_push(f"nvshmem_get for slow rank {slow_rank} step {idx}")
             nvshmem_get_on_stream(help_comm_buffer, nvshmem_q, owner_global, stream=communicate_stream)
+            nvtx.range_pop()
+            target_index = idx
+            signal_buffer, signal_size, signal_dtype = nvshmem.array_get_buffer(communication_sync_signal) 
+            nvshmem.rma.put_offset(count_array, signal_array, target_index, slow_rank, stream=communicate_stream)
             # q = tex.nvshmem_get_on_current_stream(help_comm_buffer, nvshmem_q, int(owner_global))
             q = help_comm_buffer
             
@@ -1653,6 +1675,7 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
 
             if out_for_slow is None:
                 print("warning: out_for_slow is None, allocating a new tensor for it. This may cause extra memory usage.")
+            nvtx.range_push(f"flash_attn_fwd for slow rank {slow_rank} step {idx}")
             # Need to add MLA support once Flash Attention supports MLA
             fa_outputs = flash_attn_fwd(
                 q,
@@ -1670,51 +1693,344 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                 causal=False,
                 **fa_forward_kwargs,
             )
+            nvtx.range_pop()
             if not fa_utils.v2_7_0_plus:
-                out_for_slow[:] = fa_outputs[4]
-                softmax_lse_for_slow[:] = fa_outputs[5]
+                # copy results into NVSHMEM slots (preserve nvshmem tensor objects)
+                for _slot in range(len(out_for_slow)):
+                    out_for_slow[_slot].copy_(fa_outputs[4])
+                for _slot in range(len(softmax_lse_for_slow)):
+                    softmax_lse_for_slow[_slot].copy_(fa_outputs[5])
                 if not use_flash_attn_3:
                     rng_states_for_slow = fa_outputs[7]
             else:
-                out_for_slow[:] = fa_outputs[0]
-                softmax_lse_for_slow[:] = fa_outputs[1]
+                for _slot in range(len(out_for_slow)):
+                    out_for_slow[_slot].copy_(fa_outputs[0])
+                for _slot in range(len(softmax_lse_for_slow)):
+                    softmax_lse_for_slow[_slot].copy_(fa_outputs[1])
                 if not use_flash_attn_3:
                     rng_states_for_slow = fa_outputs[3]
             
             # Send back the out to slow rank
             # Use NVSHMEM put: dst (symmetric address), src (local buffer),
             target_index = idx
-            signal_buffer, signal_size, signal_dtype = nvshmem.array_get_buffer(communication_sync_signal) 
-            # nvshmem.put(count_array[target_index:target_index+1], signal_array, slow_rank, stream=communicate_stream)
-            nvshmem.rma.put_offset(count_array, signal_array, target_index, slow_rank, stream=communicate_stream)
-            # nvshmem.rma.put_signal_offset(count_array, signal_array, target_index, communication_sync_signal, 1, nvshmem.SignalOp.SIGNAL_SET, slow_rank, stream=communicate_stream)
             # NVSHMEM put: dst (symmetric address), src (local buffer), peer=slow_rank, target_index=idx
             nvshmem.rma.put_signal_offset(nvshmem_fa_out, out_for_slow, target_index, signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
-            # nvshmem.rma.put_offset(nvshmem_fa_out, out_for_slow, target_index, slow_rank, stream=communicate_stream)
-            # nvshmem.rma.put_offset(nvshmem_fa_softmax_lse, softmax_lse_for_slow, target_index, slow_rank, stream=communicate_stream)
             nvshmem.rma.put_signal_offset(nvshmem_fa_softmax_lse, softmax_lse_for_slow, target_index, signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
+            nvshmem.put_signal(nvshmem_fa_out[target_index], out_for_slow[target_index], signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
+            nvshmem.put_signal(nvshmem_fa_softmax_lse[target_index], softmax_lse_for_slow[target_index], signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
         
+        def help_slow_ranks_fix(slow_rank, index):
+            index = int(index)
+            # Get the q from slow rank
+            print(f"helping slow rank {slow_rank} for step {index}")
+            # Use NVSHMEM get: compute owner of the (i+1)-th step Q block
+            # Map owner idx to global rank (accounting for a2a groups)
+            owner_global = cp_global_ranks[slow_rank * cp_size_a2a + rank_a2a]
+            # nvshmem_get: dst (local buffer), src (symmetric address), peer=owner_global
+            nvtx.range_push(f"nvshmem_get for slow rank {slow_rank} step {index}")
+            nvshmem_get_on_stream(help_comm_buffer, nvshmem_q, owner_global, stream=communicate_stream)
+            nvtx.range_pop()
+            target_index = index
+            signal_buffer, signal_size, signal_dtype = nvshmem.array_get_buffer(communication_sync_signal) 
+            nvshmem.rma.put_offset(count_array, signal_array, target_index, slow_rank, stream=communicate_stream)
+            # q = tex.nvshmem_get_on_current_stream(help_comm_buffer, nvshmem_q, int(owner_global))
+            q = help_comm_buffer
+            kv_idx = get_p2p_buffer_index_for_kv(rank, slow_rank, index, cp_size)
+            kv = p2p_comm_buffers[kv_idx] 
+            i = int(target_index)
+            if i <= rank:
+                # if pad_between_seqs:
+                #     cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
+                #         cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, True, True
+                #     )
+                #     cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
+                #         cu_seqlens_kv,
+                #         cu_seqlens_kv_padded,
+                #         cp_size,
+                #         (rank - i) % cp_size,
+                #         True,
+                #         False,
+                #     )
+                if qkv_format == "thd":
+                    cu_seqlens_q_per_step[i] = cu_seqlens_q // cp_size
+                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv // (cp_size * 2)
+                else:
+                    cu_seqlens_q_per_step[i] = cu_seqlens_q
+                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv_half
+                if qkv_format == "bshd":
+                    # [b, 2, sq//2, np, hn] -> [b, sq, np, hn]
+                    q_inputs[i % 2] = q.view(q.shape[0], -1, *q.shape[-2:])
+                    if enable_mla:
+                        # [b, 2, sk//2, np, hn] -> [b, sk//2, np, hn]
+                        k_part = k_part[:, 0, ...]
+                        v_part = v_part[:, 0, ...]
+                    else:
+                        # [b, 2, sk//2, 2, np, hn] -> [b, sk//2, 2, np, hn]
+                        kv_inputs[i % 2] = kv_inputs[i % 2][:, 0, ...]
+                elif qkv_format == "sbhd":
+                    # [2, sq//2, b, np, hn] -> [sq, b, np, hn]
+                    q_inputs[i % 2] = q.view(-1, *q.shape[-3:])
+                    if enable_mla:
+                        # [2, sk//2, b, np, hn] -> [sk//2, b, np, hn]
+                        k_part = k_part[0]
+                        v_part = v_part[0]
+                    else:
+                        # [2, sk//2, b, 2, np, hn] -> [sk//2, b, 2, np, hn]
+                        kv_inputs[i % 2] = kv_inputs[i % 2][0]
+                elif qkv_format == "thd":
+                    if enable_mla:
+                        # [t, np, hn] -> [t/2, np, hn]
+                        k_part = tex.thd_read_half_tensor(
+                            k_part, cu_seqlens_kv_padded, 0
+                        )
+                        v_part = tex.thd_read_half_tensor(
+                            v_part, cu_seqlens_kv_padded, 0
+                        )
+                    else:
+                        # [2, t, np, hn] -> [2, t/2, np, hn]
+                        kv = tex.thd_read_half_tensor(
+                            kv, cu_seqlens_kv_padded, 0
+                        )
+                fa_forward_args_thd = get_fa_args(
+                    True,
+                    use_flash_attn_3,
+                    qkv_format,
+                    cu_seqlens_q=cu_seqlens_q_per_step[i],
+                    cu_seqlens_kv=cu_seqlens_kv_per_step[i],
+                    max_seqlen_q=max_seqlen_q,
+                    max_seqlen_kv=max_seqlen_kv // 2,
+                )
+                if use_flash_attn_3 or (
+                    fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
+                ):
+                    fa_forward_kwargs["window_size"] = (-1, -1)
+                elif fa_utils.v2_7_0_plus:
+                    fa_forward_kwargs["window_size_left"] = -1
+                    fa_forward_kwargs["window_size_right"] = -1
+                
+                nvtx.range_push(f"flash_attn_fwd for slow rank {slow_rank} step {index}")
+                # Need to add MLA support once Flash Attention supports MLA
+                fa_outputs = flash_attn_fwd(
+                    q,
+                    (
+                        kv[..., 0, :, :]
+                        if qkv_format in ["bshd", "sbhd"]
+                        else kv[0]
+                    ),
+                    (
+                        kv[..., 1, :, :]
+                        if qkv_format in ["bshd", "sbhd"]
+                        else kv[1]
+                    ),
+                    *fa_forward_args_thd,
+                    causal=False,
+                    **fa_forward_kwargs,
+                )
+                nvtx.range_pop()
+                if not fa_utils.v2_7_0_plus:
+                    out_for_slow[i].copy_(fa_outputs[4])
+                    softmax_lse_for_slow[i].copy_(fa_outputs[5])
+                    if not use_flash_attn_3:
+                        rng_states_for_slow = fa_outputs[7]
+                else:
+                    out_for_slow[i].copy_(fa_outputs[0])
+                    softmax_lse_for_slow[i].copy_(fa_outputs[1])
+                    if not use_flash_attn_3:
+                        rng_states_for_slow = fa_outputs[3]
+            else:
+                # if pad_between_seqs:
+                #     cu_seqlens_q_per_step[i] = get_cu_seqlens_on_cp_rank(
+                #         cu_seqlens_q, cu_seqlens_q_padded, cp_size, rank, False, True
+                #     )
+                #     cu_seqlens_kv_per_step[i] = get_cu_seqlens_on_cp_rank(
+                #         cu_seqlens_kv,
+                #         cu_seqlens_kv_padded,
+                #         cp_size,
+                #         (rank - i) % cp_size,
+                #         True,
+                #         True,
+                #     )
+                if qkv_format == "thd":
+                    cu_seqlens_q_per_step_help = cu_seqlens_q // (cp_size * 2)
+                    cu_seqlens_kv_per_step_help = cu_seqlens_kv // cp_size 
+                else:
+                    cu_seqlens_q_per_step[i] = cu_seqlens_q_half
+                    cu_seqlens_kv_per_step[i] = cu_seqlens_kv
+                if qkv_format == "bshd":
+                    # [b, 2, sq//2, np, hn] -> [b, sq//2, np, hn]
+                    q_inputs[i % 2] = q[:, 1, ...]
+                    if enable_mla:
+                        # [b, 2, sk//2, np, hn] -> [b, sk, np, hn]
+                        k_part = k_part.view(k_part.shape[0], -1, *k_part.shape[-2:])
+                        v_part = v_part.view(v_part.shape[0], -1, *v_part.shape[-2:])
+                    else:
+                        # [b, 2, sk//2, 2, np, hn] -> [b, sk, 2, np, hn]
+                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                            k.shape[0], -1, 2, *k.shape[-2:]
+                        )
+                elif qkv_format == "sbhd":
+                    # [2, sq//2, b, np, hn] -> [sq//2, b, np, hn]
+                    q_inputs[i % 2] = q[1]
+                    if enable_mla:
+                        # [2, sk//2, b, np, hn] -> [sk, b, np, hn]
+                        k_part = k_part.view(-1, *k_part.shape[2:])
+                        v_part = v_part.view(-1, *v_part.shape[2:])
+                    else:
+                        # [2, sk//2, b, 2, np, hn] -> [sk, b, 2, np, hn]
+                        kv_inputs[i % 2] = kv_inputs[i % 2].view(
+                            -1, k.shape[2], 2, *k.shape[-2:]
+                        )
+                elif qkv_format == "thd":
+                    # [t, np, hn] -> [t/2, np, hn]
+                    q = tex.thd_read_half_tensor(
+                        q, cu_seqlens_q_padded, 1
+                    )
+                if use_fused_attention:
+                    q_inputs[i % 2] = q_inputs[i % 2].contiguous()
+                    if attn_bias is not None:
+                        idx = (rank - i) % cp_size
+                        attn_bias_inputs[i % 2] = torch.cat(
+                            (
+                                attn_bias_[..., 1, :, idx, :],
+                                attn_bias_[..., 1, :, (2 * cp_size - idx - 1), :],
+                            ),
+                            dim=-1,
+                        ).contiguous()
+
+                    q_part = q_inputs[i % 2]
+                    if not enable_mla:
+                        k_part = (
+                            kv_inputs[i % 2][..., 0, :, :]
+                            if qkv_format in ["bshd", "sbhd"]
+                            else kv_inputs[i % 2][0]
+                        )
+                        v_part = (
+                            kv_inputs[i % 2][..., 1, :, :]
+                            if qkv_format in ["bshd", "sbhd"]
+                            else kv_inputs[i % 2][1]
+                        )
+                    fp8_meta_kwargs = {}
+                    if fp8:
+                        q_part = QKV_quantizer.create_tensor_from_data(
+                            q_part, fake_dtype=qkv_dtype, internal=True
+                        )
+                        k_part = QKV_quantizer.create_tensor_from_data(
+                            k_part, fake_dtype=qkv_dtype, internal=True
+                        )
+                        v_part = QKV_quantizer.create_tensor_from_data(
+                            v_part, fake_dtype=qkv_dtype, internal=True
+                        )
+                        fp8_meta_kwargs["s_quantizer"] = S_quantizer_per_step[i]
+                        fp8_meta_kwargs["o_quantizer"] = O_CP_quantizer_per_step[i]
+                    out_per_step[i], aux_ctx_tensors = fused_attn_fwd(
+                        is_training,
+                        max_seqlen_q // 2,
+                        max_seqlen_kv,
+                        cu_seqlens_q_per_step[i],
+                        cu_seqlens_kv_per_step[i],
+                        q_part,
+                        k_part,
+                        v_part,
+                        qkv_dtype,
+                        fused_attn_backend,
+                        attn_scale=softmax_scale,
+                        dropout=dropout_p,
+                        qkv_layout=qkv_layout,
+                        attn_mask_type="padding" if padding else "no_mask",
+                        attn_bias_type=attn_bias_type,
+                        attn_bias=attn_bias_inputs[i % 2],
+                        cu_seqlens_q_padded=(
+                            None
+                            if cu_seqlens_q_padded is None
+                            else cu_seqlens_q_padded // 2
+                        ),
+                        cu_seqlens_kv_padded=cu_seqlens_kv_padded,
+                        **fp8_meta_kwargs,
+                    )
+                    if fp8:
+                        softmax_lse_per_step[i], _, rng_states[i] = aux_ctx_tensors
+                    else:
+                        softmax_lse_per_step[i], rng_states[i], *rest = aux_ctx_tensors
+                        attn_biases[i] = rest[0] if len(rest) > 0 else None
+                else:
+                    fa_forward_args_thd = get_fa_args(
+                        True,
+                        use_flash_attn_3,
+                        qkv_format,
+                        cu_seqlens_q=cu_seqlens_q_per_step_help,
+                        cu_seqlens_kv=cu_seqlens_kv_per_step_help,
+                        max_seqlen_q=max_seqlen_q // 2,
+                        max_seqlen_kv=max_seqlen_kv,
+                    )
+                    if use_flash_attn_3 or (
+                        fa_utils.v2_3_plus and not fa_utils.v2_7_0_plus
+                    ):
+                        fa_forward_kwargs["window_size"] = (-1, -1)
+                    elif fa_utils.v2_7_0_plus:
+                        fa_forward_kwargs["window_size_left"] = -1
+                        fa_forward_kwargs["window_size_right"] = -1
+                    nvtx.range_push(f"flash_attn_fwd for slow rank {slow_rank} step {index}")
+                    # Need to add MLA support once Flash Attention supports MLA
+                    fa_outputs = flash_attn_fwd(
+                        q,
+                        (
+                            kv[..., 0, :, :]
+                            if qkv_format in ["bshd", "sbhd"]
+                            else kv[0]
+                        ),
+                        (
+                            kv[..., 1, :, :]
+                            if qkv_format in ["bshd", "sbhd"]
+                            else kv[1]
+                        ),
+                        *fa_forward_args_thd,
+                        causal=False,
+                        **fa_forward_kwargs,
+                    )
+                    nvtx.range_pop()
+                    if not fa_utils.v2_7_0_plus:
+                        out_for_slow[i].copy_(fa_outputs[4])
+                        softmax_lse_for_slow[i].copy_(fa_outputs[5])
+                        if not use_flash_attn_3:
+                            rng_states_for_slow = fa_outputs[7]
+                    else:
+                        print("shape of out for slow and soft max for slow:", out_for_slow[i].shape, softmax_lse_for_slow[i].shape)
+                        print("shape of out for fa_outputs[0] and fa_outputs[1]:", fa_outputs[0].shape, fa_outputs[1].shape)
+
+                        out_for_slow[i].copy_(fa_outputs[0])
+                        softmax_lse_for_slow[i].copy_(fa_outputs[1])
+                        if not use_flash_attn_3:
+                            rng_states_for_slow = fa_outputs[3]
+            
+            # Send back the out to slow rank
+            # Use NVSHMEM put: dst (symmetric address), src (local buffer),
+            print("type of target_index: ", type(int(target_index)))
+            print("target_index: ", target_index)
+            print("nvshmem type of nvshmem_fa_out[target_index]: ", type(nvshmem_fa_out[int(target_index)]))
+             
+            nvshmem.put_signal(nvshmem_fa_out[int(target_index)], out_for_slow[i], signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
+            nvshmem.put_signal(nvshmem_fa_softmax_lse[int(target_index)], softmax_lse_for_slow[i], signal_buffer, 1, nvshmem.SignalOp.SIGNAL_ADD, slow_rank, stream=communicate_stream)
+
+
         nvshmem.quiet(communicate_stream)
         communicate_stream.sync()
-        # if rank == 3:
-        #     print("rank3 helping loop")
+
         j = 0
         nvtx.range_push("helping slow ranks")
         print(f"rank {rank} start helping slow ranks loop")
         while True:
             print("iteration: ", j)
-            # nvshmem.fcollect(count_gather_array, count_array, cp_size)
             nvtx.range_push("nvshmem.get_gather_count_array")
             # Replace collective fcollect with per-peer nvshmem.get to gather
             # each peer's count_array into count_gather_array slices.
-            # dst slice for peer p is count_gather_array[p*cp_size:(p+1)*cp_size]
             for p in range(cp_size):
                 peer_global = cp_global_ranks[p * cp_size_a2a + rank_a2a]
                 # nvshmem.rma.get_offset(count_gather_array, count_array, p * cp_size, peer_global, stream=gather_info_stream)
                 nvshmem.get(count_gather_array_fix[p], count_array, peer_global, stream=gather_info_stream)
             # Ensure remote puts/gets on the gather stream are complete before reading.
+            nvshmem.quiet(gather_info_stream)
             gather_info_stream.sync()
-            # nvshmem.quiet(gather_info_stream)
+
             nvtx.range_pop()
 
             # true_count_per_pe = cp.array([cp.sum(count_gather_array[i*cp_size:(i+1)*cp_size]) for i in range(cp_size)])
@@ -1730,21 +2046,16 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
             slow_count = count_gather_array[slow_rank*cp_size:(slow_rank+1)*cp_size]
             last_false_index = len(slow_count) - cp.argmax(cp.flip(slow_count) == False) - 1
 
-            # q_local = q
             print("finished rank", rank, "helping slow rank", slow_rank, "for step", last_false_index)
-            # print("count array", count_array)
-            help_slow_ranks(slow_rank, last_false_index)
+            nvtx.range_push(f"helping slow rank {slow_rank} for step {last_false_index}")
+            help_slow_ranks_fix(slow_rank, last_false_index)
+            nvtx.range_pop()
             j += 1
             if(j==20):
                 print("helping slow ranks is taking too long, breaking out of the loop to avoid infinite loop.")
                 break
         nvtx.range_pop()
-        # if rank == 3:
-        #     print("rank3 end help loop")
-        # if rank == 3:
-        #     print("rank3 enter 2nd half correction loop")
-        # q = q_local
-        # print("enter the 2 nd half correction loop")
+
         for i in range(cp_size):
             if i <= rank or not causal:
                 if qkv_format in ["bshd", "sbhd"]:
@@ -1787,6 +2098,9 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                         seq_dim,
                     )
                 elif qkv_format == "thd":
+                    print("rank ", rank, " is correcting the out for step ", i,)
+                    print("shape of out before correction: ", out.shape)
+                    print("shape of out_per_step[i]: ", out_per_step[i].shape)
                     tex.thd_out_correction(
                         out,
                         out_per_step[i],
@@ -1796,8 +2110,6 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
                         True,
                         softmax_lse_in_packed_format,
                     )
-        # if rank == 3:
-        #     print("finished the 2 nd half correction loop")
 
         kv = p2p_comm_buffers[-1]
         if qkv_format == "bshd":
@@ -1916,18 +2228,23 @@ class AttnFuncWithCPAndKVP2P(torch.autograd.Function):
         # free up some nvshmem buffers
         nvshmem.free_tensor(nvshmem_kv)
         nvshmem.free_tensor(help_comm_buffer)
-        nvshmem.free_tensor(nvshmem_fa_out)
-        nvshmem.free_tensor(nvshmem_fa_softmax_lse)
+        # nvshmem.free_tensor(nvshmem_fa_out)
+        # nvshmem.free_tensor(nvshmem_fa_softmax_lse)
         nvshmem.free_array(count_array)
         nvshmem.free_array(count_gather_array)
         nvshmem.free_array(signal_array)
-        nvshmem.free_tensor(out_for_slow)
-        nvshmem.free_tensor(softmax_lse_for_slow)
+        # nvshmem.free_tensor(out_for_slow)
+        # nvshmem.free_tensor(softmax_lse_for_slow)
         nvshmem.free_tensor(nvshmem_q)
+        nvshmem.free_array(communication_sync_signal)
         # print("freed nvshmem buffers used for communication and helping slow ranks")
         for i in  range(cp_size):
             nvshmem.free_tensor(p2p_comm_buffers[i])
             nvshmem.free_array(count_gather_array_fix[i])
+            nvshmem.free_tensor(nvshmem_fa_out[i])
+            nvshmem.free_tensor(nvshmem_fa_softmax_lse[i])
+            nvshmem.free_tensor(out_for_slow[i])
+            nvshmem.free_tensor(softmax_lse_for_slow[i])
         return out_ret
 
     @staticmethod
